@@ -48,8 +48,20 @@ ENTRE_LETRAS = 1500    # ms de silencio entre una letra y la siguiente
 ENTRE_PALABRAS = 3000  # ms de silencio entre una palabra y la siguiente
 SI = 150               # "sí": una vibración rápida
 NO = 1500              # "no": una vibración larga
+PRUEBA = [PULSO, PAUSA, PULSO, PAUSA, 1000]  # botón «Probar»: dos pulsos como los de una letra y uno largo
 
-MAX_LETRAS = 40        # tope por mensaje, para no dejar el teléfono vibrando minutos
+# Fuerza. Chrome no deja elegir la fuerza de la vibración; para que se sienta más suave,
+# el teléfono parte cada vibración en pulsos muy cortos: (nombre, ms que vibra, ms que calla).
+FUERZAS = [
+    ("Muy suave", 8, 24),
+    ("Suave", 10, 16),
+    ("Media", 12, 12),
+    ("Fuerte", 16, 8),
+    ("Máxima", 0, 0),  # sin partir: la vibración de siempre
+]
+FUERZA = 3             # la que trae puesta la página de enviar: 1 = muy suave … 5 = máxima
+
+MAX_LETRAS = 40       # tope por mensaje, para no dejar el teléfono vibrando minutos
 
 SIN_ACENTOS = str.maketrans("áéíóúü", "aeiouu")
 
@@ -87,11 +99,25 @@ def pasos_de_texto(texto):
 
 def armar(pedido):
     """Convierte lo que pide la página de enviar en (texto para mostrar, pasos de vibración)."""
+    if pedido.get("tipo") == "prueba":
+        return "PRUEBA", [paso("", PRUEBA)]
     if pedido.get("tipo") == "si":
         return "SÍ", [paso("SÍ", [SI])]
     if pedido.get("tipo") == "no":
         return "NO", [paso("NO", [NO])]
     return pasos_de_texto(str(pedido.get("texto", "")))
+
+
+def fuerza_de(pedido):
+    """La fuerza que eligió la página de enviar: (su nombre, pulsos).
+
+    `pulsos` es [ms que vibra, ms que calla] de cada pulso, o None para vibrar como siempre.
+    """
+    nivel = pedido.get("fuerza")
+    if not (type(nivel) is int and 1 <= nivel <= len(FUERZAS)):
+        nivel = FUERZA
+    nombre, vibra, calla = FUERZAS[nivel - 1]
+    return nombre, ([vibra, calla] if vibra else None)
 
 
 # ─────────────── Reparto de mensajes a los teléfonos ───────────────
@@ -165,12 +191,12 @@ class Canal:
             if self.telefonos.pop(telefono, None):
                 self._avisar()
 
-    def enviar(self, pasos):
+    def enviar(self, pasos, pulsos=None):
         with self.candado:
             listos = self._contar()[0]
             self.ultimo += 1
             for datos in self.telefonos.values():
-                datos["cola"].append((time.monotonic(), {"id": self.ultimo, "pasos": pasos}))
+                datos["cola"].append((time.monotonic(), {"id": self.ultimo, "pasos": pasos, "pulsos": pulsos}))
             self.candado.notify_all()
             return self.ultimo, listos
 
@@ -523,9 +549,42 @@ const decir = texto => { $('estado').textContent = texto; };
 // a los navegadores; con esta cabecera no se la pone a las peticiones que hace esta página.
 const pedir = (ruta, opciones) => fetch(ruta, { ...opciones, headers: { 'X-Pinggy-No-Screen': '1' } });
 
+// Chrome no deja elegir la fuerza de la vibración. Para que se sienta más suave, cada vibración
+// se parte en pulsos muy cortos (vibra unos ms, calla otros) que en total duran lo mismo.
+function partir(patron, pulsos) {
+  if (!pulsos || !(pulsos[0] > 0 && pulsos[1] > 0)) return patron;   // sin pulsos: la vibración de siempre
+  const [vibra, calla] = pulsos;
+  const salida = [];
+  const poner = (ms, vibrando) => {   // en las posiciones pares va lo que vibra; en las impares, el silencio
+    if ((salida.length % 2 === 0) === vibrando) salida.push(ms);
+    else if (salida.length) salida[salida.length - 1] += ms;
+    else salida.push(0, ms);
+  };
+  patron.forEach((ms, i) => {
+    if (i % 2) return poner(ms, false);
+    for (let resto = ms; resto > 0; resto -= vibra + calla) {
+      poner(Math.min(vibra, resto), true);
+      if (resto > vibra) poner(Math.min(calla, resto - vibra), false);
+    }
+  });
+  return salida;
+}
+
+// Chrome acepta como mucho 99 tramos de una vez: un patrón más largo se le da por partes, a su hora.
+function vibrar(patron) {
+  if (!puedeVibrar || document.hidden || !navigator.vibrate(patron.slice(0, 98))) return false;
+  let t = 0;
+  for (let i = 98; i < patron.length; i += 98) {
+    t += patron.slice(i - 98, i).reduce((a, b) => a + b, 0);
+    const parte = patron.slice(i, i + 98);
+    setTimeout(() => document.hidden || navigator.vibrate(parte), t);
+  }
+  return true;
+}
+
 // Vibra un paso (una letra, un "sí" o un "no") y lo dibuja al mismo ritmo.
 // Devuelve si el teléfono aceptó vibrar: con la página oculta no lo hace.
-function tocar(paso) {
+function tocar(paso, pulsos) {
   $('circulo').textContent = $('verLetras').checked ? paso.etiqueta : '';
   $('puntos').replaceChildren();
   let t = 0;
@@ -539,7 +598,7 @@ function tocar(paso) {
     }
     t += ms;
   });
-  return puedeVibrar && !document.hidden && navigator.vibrate(paso.patron);
+  return vibrar(partir(paso.patron, pulsos));
 }
 
 function confirmar(id, vibro) {
@@ -553,7 +612,7 @@ async function reproducir() {
     const mensaje = cola.shift();
     let vibro = true;
     for (const [i, paso] of mensaje.pasos.entries()) {
-      vibro = tocar(paso) && vibro;
+      vibro = tocar(paso, mensaje.pulsos) && vibro;
       await esperar(paso.patron.reduce((a, b) => a + b));
       if (i === mensaje.pasos.length - 1) confirmar(mensaje.id, vibro);
       await esperar(paso.silencio);
@@ -714,6 +773,16 @@ PAGINA_ENVIAR = r"""<!doctype html>
   .nota { font-size: 14px; color: var(--tenue); }
   .nota.bien { color: var(--bien); }
   .nota.mal { color: var(--mal); }
+  #fuerza { display: flex; align-items: center; gap: 14px; }
+  #fuerza input { flex: 1; width: 0; padding: 0; border: 0; background: none; accent-color: var(--acento); }
+  #fuerza input:focus { outline: none; }
+  #fuerza input:focus-visible { outline: 2px solid var(--acento); outline-offset: 4px; }
+  #nivelNombre { min-width: 6em; }
+  #probar { padding: 6px 16px; border-radius: 999px; font-size: 14px; }
+  li .etiqueta {
+    flex: none; font-size: 13px; color: var(--tenue);
+    border: 1px solid var(--linea); border-radius: 999px; padding: 0 8px;
+  }
 </style>
 </head>
 <body>
@@ -735,6 +804,18 @@ PAGINA_ENVIAR = r"""<!doctype html>
         <p id="aviso" hidden></p>
       </div>
     </div>
+  </section>
+
+  <section>
+    <h2>Fuerza</h2>
+    <div id="fuerza">
+      <input type="range" id="nivel" min="1" max="5" value="3" aria-label="Fuerza de la vibración">
+      <b id="nivelNombre"></b>
+      <button type="button" id="probar">Probar</button>
+    </div>
+    <p class="ayuda">Todo lo que mandes vibra con esta fuerza. Como Chrome no deja cambiarla directamente,
+      el teléfono la baja vibrando a pulsos muy rápidos, y cada teléfono lo siente distinto: con «Probar»
+      ves cómo queda en el tuyo.</p>
   </section>
 
   <section>
@@ -784,7 +865,8 @@ async function enviar(pedido) {
   $('error').hidden = true;
   let r;
   try {
-    r = await (await fetch('/api/enviar', { method: 'POST', body: JSON.stringify(pedido) })).json();
+    const cuerpo = JSON.stringify({ ...pedido, fuerza: Number($('nivel').value) });
+    r = await (await fetch('/api/enviar', { method: 'POST', body: cuerpo })).json();
   } catch (error) {
     r = { ok: false, error: 'El servidor no responde. ¿Sigue abierto en la Terminal?' };
   }
@@ -795,9 +877,12 @@ async function enviar(pedido) {
   }
   const fila = document.createElement('li');
   const texto = document.createElement('b');
+  const fuerza = document.createElement('span');
   const nota = document.createElement('span');
   texto.textContent = r.texto;
-  fila.append(texto, nota);
+  fuerza.className = 'etiqueta';
+  fuerza.textContent = r.fuerza;
+  fila.append(texto, fuerza, nota);
   $('registro').prepend(fila);
   while ($('registro').children.length > 30) $('registro').lastChild.remove();
   if (r.listos) anotar(nota, 'vibrando…');
@@ -877,7 +962,29 @@ $('formulario').onsubmit = async evento => {
   if (await enviar({ texto: $('texto').value })) $('texto').value = '';
 };
 
+// La fuerza elegida se recuerda en esta computadora y va con todo lo que se manda.
+let niveles = [];                 // sus nombres, de la más suave a la más fuerte
+const recordado = (() => {
+  try { return Number(localStorage.getItem('fuerza')) || 0; } catch (error) { return 0; }
+})();
+if (recordado) $('nivel').value = recordado;
+
+function nombrarNivel() {
+  const nombre = niveles[$('nivel').value - 1] || '';
+  $('nivelNombre').textContent = nombre;
+  $('nivel').setAttribute('aria-valuetext', nombre);
+}
+$('nivel').oninput = () => {
+  nombrarNivel();
+  try { localStorage.setItem('fuerza', $('nivel').value); } catch (error) {}
+};
+$('probar').onclick = () => enviar({ tipo: 'prueba' });
+
 fetch('/api/codigo').then(r => r.json()).then(codigo => {
+  niveles = codigo.fuerzas;
+  $('nivel').max = niveles.length;
+  if (!recordado) $('nivel').value = codigo.fuerza;
+  nombrarNivel();
   $('disponibles').textContent = codigo.letras.map(l => l.letra).join(' ');
   for (const l of codigo.letras) {
     const tecla = document.createElement('button');
@@ -984,7 +1091,8 @@ class Manejador(BaseHTTPRequestHandler):
             CANAL.visible(q.get("t", "?"), q.get("visible") == "1")
             self._responder({"ok": True})
         elif ruta == "/api/codigo":
-            self._responder({"letras": [{"letra": letra.upper(), "veces": veces(letra)} for letra in LETRAS]})
+            self._responder({"letras": [{"letra": letra.upper(), "veces": veces(letra)} for letra in LETRAS],
+                             "fuerzas": [nombre for nombre, _, _ in FUERZAS], "fuerza": FUERZA})
         elif ruta in ("/enviar", "/api/estado", "/qr.svg") and not self._puede_enviar():
             self._responder(SIN_CLAVE if NUBE else SOLO_AQUI, "text/plain", 403)
         elif ruta == "/enviar":
@@ -1014,10 +1122,12 @@ class Manejador(BaseHTTPRequestHandler):
             except ValueError as error:
                 self._responder({"ok": False, "error": str(error)}, codigo=400)
                 return
-            mensaje, listos = CANAL.enviar(pasos)
-            print("  Enviado: " + texto + ("" if listos else "   (no había teléfono listo)"), flush=True)
+            fuerza, pulsos = fuerza_de(pedido)
+            mensaje, listos = CANAL.enviar(pasos, pulsos)
+            print("  Enviado: %s · fuerza %s%s" % (texto, fuerza.lower(), "" if listos else "   (no había teléfono listo)"),
+                  flush=True)
             self._responder({
-                "ok": True, "id": mensaje, "texto": texto, "listos": listos,
+                "ok": True, "id": mensaje, "texto": texto, "fuerza": fuerza, "listos": listos,
                 "duracion": sum(sum(p["patron"]) + p["silencio"] for p in pasos),
             })
         elif ruta == "/api/ack":
